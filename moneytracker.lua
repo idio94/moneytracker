@@ -1,6 +1,6 @@
 script_name("Money Tracker")
 script_author("Tay Forbes")
-script_version("1.3")
+script_version("1.4")
 script_description("Logs where every cent of your money goes. /money or Alt+4")
 
 -- Money Tracker for Horizon Roleplay (SA-MP, MoonLoader, LuaJIT): the separate version.
@@ -11,6 +11,8 @@ script_description("Logs where every cent of your money goes. /money or Alt+4")
 --   * Keeps your bank balance from /stats, the payday statement and bank messages.
 --   * Adds up what each turf / point fight cost you (guns, heals, vests, hospital).
 --   * Adds up how much you /pay and /wiretransfer each person, and what they send you.
+--   * Mats & drugs tab: logs every change in your materials, pot and crack and why (used, given, gifts,
+--     safe, getmats...), checked against /stats so the amounts always match.
 --   * Reads your saved chat logs (moonloader\logs\chat\YYYY-MM-DD.txt, if a chat logger writes them)
 --     and adds money lines it didn't see live. /money import reads them again.
 --
@@ -60,7 +62,8 @@ local UPDATE_URL = "https://raw.githubusercontent.com/idio94/moneytracker/main/"
 
 -- the tracker itself (the same code Forbes uses)
 local Core = (function()
-    -- Money Tracker core: everything that tracks your money, plus the Fights / Log / People / Categories tabs.
+    -- Money Tracker core: everything that tracks your money, plus the Fights / Log / People / Categories /
+    -- Mats & drugs tabs.
     -- The same code runs in the separate moneytracker.lua and on the Forbes "Money Tracker" page. Each of those
     -- is a small host that gives the core a data folder, a way to print, its settings and a Settings tab.
     --
@@ -1436,6 +1439,450 @@ local Core = (function()
     end
 
     -------------------------------------------------------------------------------
+    -- materials and drugs: what you have of each, every change and why
+    -------------------------------------------------------------------------------
+    -- Read only from server lines and /stats ("(Materials: N) - (Pot: N) - (Crack: N)"). Each line that says what
+    -- changed adds an entry. When /stats shows a different amount than the lines added up to, the difference is logged
+    -- too ("Unknown", or "While off" for the first /stats after you load in), so the amounts always end up right.
+    -- Files: items-YYYY-MM.jsonl (one line per change) and items.json (what you had at the last change).
+
+    local ITEMS = {
+        NAMES = { mats = "Materials", pot = "Pot", crack = "Crack" },
+        ORDER = { "mats", "pot", "crack" },
+        CATS = { "Used", "Given", "Received", "Bought", "Sold", "Got mats", "Made guns", "Crafted", "Gift", "Storage", "Taken",
+            "Unknown", "While off" },
+        KEYS = { "id", "t", "item", "n", "after", "cat", "auto", "who", "msg", "note" },
+        months = {},          -- "2026-12" -> { key, list }
+        bal = {},             -- what you have now (nil until a /stats or items.json says)
+        bal_t = nil,
+        bal_src = nil,
+        live = false,         -- a /stats was seen since you loaded in
+        hints = {},           -- your own lines about mats / pot / crack that no rule matched (shown with an Unknown change)
+        reason = {},          -- item -> { cat, msg, t }: a line said why, but not how much (e.g. you made a gun)
+        version = 0,
+        seq = 0,
+        dirty_at = nil,       -- items.json needs saving
+        sum = nil, sum_sig = nil,
+    }
+
+    do
+
+        local I = ITEMS
+
+        local function file_of(key)
+            return data_path("items-" .. key .. ".jsonl")
+        end
+
+        -- "grams of crack", "Crack", "materials", "mats" -> "crack" / "pot" / "mats" (material packages aren't materials)
+        function I.item_of(s)
+            s = " " .. tostring(s or ""):lower() .. " "
+            if s:find("package", 1, true) then
+                return nil
+            end
+            if s:find("crack", 1, true) then
+                return "crack"
+            elseif s:find("%f[%a]pot%f[%A]") then
+                return "pot"
+            elseif s:find("material", 1, true) or s:find("%f[%a]mats%f[%A]") then
+                return "mats"
+            end
+            return nil
+        end
+
+        local function clean(e)
+            if type(e) ~= "table" then
+                return nil
+            end
+            local t, n = tonumber(e.t), tonumber(e.n)
+            if not t or not n or not I.NAMES[e.item] then
+                return nil
+            end
+            local out = { t = t, n = n, item = e.item }
+            out.id = (type(e.id) == "string" or type(e.id) == "number") and tostring(e.id) or new_id()
+            out.after = tonumber(e.after)
+            out.cat = type(e.cat) == "string" and e.cat ~= "" and e.cat or "Unknown"
+            out.auto = type(e.auto) == "string" and e.auto ~= "" and e.auto or out.cat
+            out.who = type(e.who) == "string" and e.who ~= "" and e.who or nil
+            out.msg = type(e.msg) == "string" and e.msg or ""
+            out.note = type(e.note) == "string" and e.note ~= "" and e.note or nil
+            return out
+        end
+
+        function I.load_month(key)
+            local m = I.months[key]
+            if m then
+                return m
+            end
+            m = { key = key, list = {} }
+            I.months[key] = m
+            local p = file_of(key)
+            if not file_exists(p) and file_exists(p .. ".tmp") then
+                os.rename(p .. ".tmp", p)
+            end
+            local f = io.open(p, "rb")
+            if f then
+                for line in f:lines() do
+                    if line:find("%S") then
+                        local ok, raw = pcall(json.decode, line)
+                        local e = ok and clean(raw)
+                        if e then
+                            I.seq = I.seq + 1
+                            e._i = I.seq
+                            m.list[#m.list + 1] = e
+                        else
+                            m.bad = true
+                        end
+                    end
+                end
+                f:close()
+            end
+            table.sort(m.list, function(a, b)
+                if a.t ~= b.t then
+                    return a.t < b.t
+                end
+                return a._i < b._i
+            end)
+            I.version = I.version + 1
+            return m
+        end
+
+        function I.save_month(m)
+            local lines = {}
+            for i, e in ipairs(m.list) do
+                lines[i] = json.encode(e, I.KEYS)
+            end
+            lines[#lines + 1] = ""
+            local p = file_of(m.key)
+            if m.bad and not m.bak_done then
+                local old = read_file(p)
+                local f = old and io.open(p .. ".bak", "wb")
+                if f then
+                    f:write(old)
+                    f:close()
+                end
+                m.bak_done = true
+            end
+            local ok, err = write_file_atomic(p, table.concat(lines, "\n"))
+            if ok then
+                m.dirty_at = nil
+            else
+                report("save items " .. m.key, err)
+            end
+        end
+
+        function I.save_state()
+            local ok, err = write_file_atomic(data_path("items.json"),
+                json.encode({ mats = I.bal.mats, pot = I.bal.pot, crack = I.bal.crack, t = I.bal_t, src = I.bal_src }))
+            if ok then
+                I.dirty_at = nil
+            else
+                report("save items.json", err)
+            end
+        end
+
+        function I.load()
+            I.months, I.bal, I.hints, I.reason = {}, {}, {}, {}
+            I.bal_t, I.bal_src, I.live, I.dirty_at, I.sum_sig = nil, nil, false, nil, nil
+            local s = read_file(data_path("items.json"))
+            local ok, st = pcall(json.decode, s or "")
+            if ok and type(st) == "table" then
+                for _, k in ipairs(I.ORDER) do
+                    I.bal[k] = tonumber(st[k])
+                end
+                I.bal_t, I.bal_src = tonumber(st.t), type(st.src) == "string" and st.src or nil
+            end
+            local ck = month_key(os.time())
+            I.load_month(prev_month_key(ck))
+            I.load_month(ck)
+        end
+
+        function I.months_list()
+            local out, seen = {}, {}
+            pcall(function()
+                local h, name = findFirstFile(HOST.dir .. SEP .. "items-*.jsonl")
+                if h then
+                    while name do
+                        local k = name:match("^items%-(%d%d%d%d%-%d%d)%.jsonl$")
+                        if k and not seen[k] then
+                            out[#out + 1] = k
+                            seen[k] = true
+                        end
+                        name = findNextFile(h)
+                    end
+                    findClose(h)
+                end
+            end)
+            for k in pairs(I.months) do
+                if not seen[k] then
+                    out[#out + 1] = k
+                end
+            end
+            table.sort(out, function(a, b)
+                return a > b
+            end)
+            return out
+        end
+
+        -- one change: n is signed (+ came in, - went out)
+        function I.add(item, n, cat, msg, who)
+            if not I.NAMES[item] or not n or n == 0 then
+                return nil
+            end
+            if I.bal[item] then
+                I.bal[item] = math.max(0, I.bal[item] + n)
+                I.bal_t, I.bal_src = os.time(), "chat"
+                I.dirty_at = I.dirty_at or os.clock()
+            end
+            local e = { id = new_id(), t = os.time(), item = item, n = n, after = I.bal[item], cat = cat, auto = cat, who = who, msg = msg or "" }
+            local key = month_key(e.t)
+            local m = I.months[key] or I.load_month(key)
+            I.seq = I.seq + 1
+            e._i = I.seq
+            m.list[#m.list + 1] = e
+            local f = io.open(file_of(key), "ab")
+            if f then
+                f:write(json.encode(e, I.KEYS), "\n")
+                f:close()
+            else
+                m.dirty_at = os.clock()
+            end
+            I.version = I.version + 1
+            return e
+        end
+
+        function I.set_category(e, cat)
+            if e.cat == cat then
+                return
+            end
+            e.cat = cat
+            local m = I.months[month_key(e.t)]
+            if m then
+                m.dirty_at = os.clock()
+            end
+            I.version = I.version + 1
+        end
+
+        -- /stats: the real amounts. Anything the lines didn't explain is logged as its own change.
+        function I.stats(have)
+            local first = not I.live
+            local changed = false
+            I.live = true
+            for _, item in ipairs(I.ORDER) do
+                local v = have[item]
+                local old = I.bal[item]
+                if v and old and v ~= old then
+                    local diff = v - old
+                    local r = I.reason[item]
+                    local cat, msg
+                    if first then
+                        cat = "While off"
+                        msg = "Changed while the tracker wasn't running (" .. commas(old) .. " before, /stats now shows " .. commas(v) .. ")"
+                    elseif r and os.clock() - r.t < 600 and (r.sign == 0 or r.sign * diff > 0) then
+                        cat, msg = r.cat, r.msg
+                    else
+                        cat = "Unknown"
+                        msg = "No message explained it (/stats showed " .. commas(v) .. ", expected " .. commas(old) .. ")"
+                        local seen = {}
+                        for _, h in ipairs(I.hints) do
+                            if os.clock() - h.t < 600 and (h.item == item or h.item == nil) then
+                                seen[#seen + 1] = h.text
+                            end
+                        end
+                        if #seen > 0 then
+                            msg = msg .. ". Lines just before: " .. table.concat(seen, " | ")
+                        end
+                    end
+                    I.bal[item] = old -- I.add moves it on to v
+                    I.add(item, diff, cat, msg)
+                end
+                if v and v ~= old then
+                    I.bal[item] = v
+                    changed = true
+                end
+                I.reason[item] = nil
+            end
+            I.hints = {}
+            if changed or I.bal_src ~= "/stats" then
+                I.dirty_at = I.dirty_at or os.clock()
+            end
+            I.bal_t, I.bal_src = os.time(), "/stats"
+        end
+
+        local function n_of(s)
+            return tonumber((tostring(s or ""):gsub(",", "")))
+        end
+
+        -- lines that mention mats / pot / crack but are about someone else (or only show what they have)
+        local NOISE = { " says", " shouts", " whispers", "^%*%* ", "^%(%(", "^Advertisement", "^News:", "^SMS:", "^HQ:", "has used some",
+            "take over", "taken control", "available for capture", "Capper:", "^%d[%d,]* grams of", "^%d[%d,]* materials%.$",
+            "Gunlocker", "too stoned", "must wait", "don't have any", "USAGE:", "^%*%*%*", "^%[", "Level %d+ Player", "Helper " }
+
+        -- known lines: each returns item, signed amount, category, who (Seen in your chat logs unless marked "guess")
+        local RULES = {
+            -- seen: " You used 2 grams of crack!"
+            { "^You used ([%d,]+) grams? of (%a+)!", function(a, w) return I.item_of(w), -n_of(a), "Used" end },
+            -- seen: "You have given Minho Yang 5 Crack."
+            { "^You have given (.-) ([%d,]+) (%a+)%.?$", function(who, a, w) return I.item_of(w), -n_of(a), "Given", who end },
+            -- seen: "You have withdrawn 500 grams of crack from your house safe."
+            { "^You have withdrawn ([%d,]+) (.-) from (.-)%.?$", function(a, w, from) return I.item_of(w), n_of(a), "Storage", from end },
+            -- seen: "As this is your first paycheck of the day you have received a random gift. You have received 5 grams of pot!"
+            { "random gift%. You have received ([%d,]+) (.-)!", function(a, w) return I.item_of(w), n_of(a), "Gift" end },
+            -- seen in Forbes's Auto Get Mats: "The factory gave you N materials for your delivery, ..."
+            { "^The factory gave you ([%d,]+) materials", function(a) return "mats", n_of(a), "Got mats" end },
+            -- guesses
+            { "^(.-) has given you ([%d,]+) (%a+)%.?$", function(who, a, w) return I.item_of(w), n_of(a), "Received", who end },
+            { "^You have received ([%d,]+) (.-) from (.-)%.?$", function(a, w, who) return I.item_of(w), n_of(a), "Received", who end },
+            { "^You have deposited ([%d,]+) (.-) in[t]?o? (.-)%.?$", function(a, w, to) return I.item_of(w), -n_of(a), "Storage", to end },
+            { "^You have put ([%d,]+) (.-) in[t]?o? (.-)%.?$", function(a, w, to) return I.item_of(w), -n_of(a), "Storage", to end },
+            { "^You have stored ([%d,]+) (.-) in[t]?o? (.-)%.?$", function(a, w, to) return I.item_of(w), -n_of(a), "Storage", to end },
+            { "^You have taken ([%d,]+) (.-) from (.-)%.?$", function(a, w, from) return I.item_of(w), n_of(a), "Storage", from end },
+            { "^%* You bought ([%d,]+) (.-) for %$[%d,]+ from (.-)%.?$", function(a, w, who) return I.item_of(w), n_of(a), "Bought", who end },
+            { "^You have bought ([%d,]+) (.-) for %$", function(a, w) return I.item_of(w), n_of(a), "Bought" end },
+            { "^%* You sold ([%d,]+) (.-) to (.-) for %$", function(a, w, who) return I.item_of(w), -n_of(a), "Sold", who end },
+            { "^You have sold ([%d,]+) (.-) to (.-) for %$", function(a, w, who) return I.item_of(w), -n_of(a), "Sold", who end },
+            { "^You have sold ([%d,]+) (.-) for %$", function(a, w) return I.item_of(w), -n_of(a), "Sold" end },
+        }
+
+        -- lines that say why something changed but not by how much: the next /stats gives the amount
+        -- seen: "* Moe Abdul Hak created a Gun from Materials, and hands it to himself." (yours when the name is yours)
+        local REASONS = {
+            { "^%* (.-) created a (.-) from Materials", function(who) return is_me(who) and "mats", "Made guns", -1 end },
+            { "^You have crafted ", function() return "mats", "Crafted", -1 end },                          -- guess
+            { "^%* (.-) crafts? ", function(who) return is_me(who) and "mats", "Crafted", -1 end },           -- guess
+            { "^(.-) has taken (.-) from you", function(_, what) return I.item_of(what), "Taken", -1 end },   -- guess
+            { "^(.-confiscat.*)$", function(line) return I.item_of(line), "Taken", -1 end },                  -- guess
+        }
+
+        -- returns true when the line was about mats / pot / crack
+        function I.on_line(text)
+            -- /stats (only your own: the header line before it has your name)
+            local m_s, p_s, c_s = text:match("%(Materials: ([%d,]+)%) %- %(Pot: ([%d,]+)%) %- %(Crack: ([%d,]+)%)")
+            if m_s then
+                if is_me(S.stats_owner) and os.clock() - (S.stats_owner_t or 0) < 3 then
+                    I.stats({ mats = n_of(m_s), pot = n_of(p_s), crack = n_of(c_s) })
+                end
+                return true
+            end
+            if not I.item_of(text) and not text:find("created a ", 1, true) and not text:find("craft", 1, true) then
+                return false
+            end
+            local gift = text:match("^DIAMOND DONATOR GIFT: (.+)$")
+            if gift then
+                -- seen: "DIAMOND DONATOR GIFT: 5 pot & 4 crack", "DIAMOND DONATOR GIFT: 200 materials"
+                for a, w in gift:gmatch("([%d,]+) (%a+)") do
+                    I.add(I.item_of(w), n_of(a), "Gift", text)
+                end
+                return true
+            end
+            for _, r in ipairs(RULES) do
+                local caps = { text:match(r[1]) }
+                if caps[1] then
+                    local item, n, cat, who = r[2](unpack(caps))
+                    if item and n and n ~= 0 then
+                        I.add(item, n, cat, text, who and trim(who:gsub("%(player: %d+%)", "")) or nil)
+                        return true
+                    end
+                end
+            end
+            for _, r in ipairs(REASONS) do
+                local caps = { text:match(r[1]) }
+                if caps[1] then
+                    local item, cat, sign = r[2](unpack(caps))
+                    if item then
+                        I.reason[item] = { cat = cat, msg = text, sign = sign, t = os.clock() }
+                        return true
+                    end
+                end
+            end
+            for _, p in ipairs(NOISE) do
+                if text:find(p) then
+                    return false
+                end
+            end
+            if text:find("%d") and I.item_of(text) then
+                local h = I.hints
+                h[#h + 1] = { text = text, item = I.item_of(text), t = os.clock() }
+                if #h > 5 then
+                    table.remove(h, 1)
+                end
+            end
+            return false
+        end
+
+        function I.tick()
+            local c = os.clock()
+            for _, m in pairs(I.months) do
+                if m.dirty_at and c - m.dirty_at > 2 then
+                    I.save_month(m)
+                end
+            end
+            if I.dirty_at and c - I.dirty_at > 2 then
+                I.save_state()
+            end
+        end
+
+        function I.save_all()
+            for _, m in pairs(I.months) do
+                if m.dirty_at then
+                    I.save_month(m)
+                end
+            end
+            if I.dirty_at then
+                I.save_state()
+            end
+        end
+
+        -- totals for today / this week / this month: per item, and per reason ("Storage" moves aren't counted in or out)
+        function I.totals()
+            local now = os.time()
+            local sig = I.version .. "|" .. os.date("%Y-%m-%d", now)
+            if sig == I.sum_sig and I.sum then
+                return I.sum
+            end
+            local ck = month_key(now)
+            if not I.months[ck] then
+                I.load_month(ck)
+            end
+            if not I.months[prev_month_key(ck)] then
+                I.load_month(prev_month_key(ck))
+            end
+            local starts = { today = day_start(now), week = week_start(now), month = month_start(now) }
+            local sum = {}
+            for p in pairs(starts) do
+                sum[p] = { items = {}, cats = {} }
+                for _, k in ipairs(I.ORDER) do
+                    sum[p].items[k] = { inn = 0, out = 0 }
+                end
+            end
+            for _, m in pairs(I.months) do
+                for _, e in ipairs(m.list) do
+                    for p, t0 in pairs(starts) do
+                        if e.t >= t0 then
+                            local s = sum[p]
+                            local c = s.cats[e.cat]
+                            if not c then
+                                c = { mats = 0, pot = 0, crack = 0 }
+                                s.cats[e.cat] = c
+                            end
+                            c[e.item] = c[e.item] + e.n
+                            if e.cat ~= "Storage" then
+                                local it = s.items[e.item]
+                                if e.n > 0 then
+                                    it.inn = it.inn + e.n
+                                else
+                                    it.out = it.out - e.n
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+            I.sum, I.sum_sig = sum, sig
+            return sum
+        end
+    end
+
+    -------------------------------------------------------------------------------
     -- reading server messages
     -------------------------------------------------------------------------------
 
@@ -1737,6 +2184,7 @@ local Core = (function()
             end
 
             safe("fights", fight_on_line, text)
+            safe("items", ITEMS.on_line, text)
 
             if stmt_line(text) then
                 return
@@ -3002,6 +3450,7 @@ local Core = (function()
             { "log", "Log", "LIST" },
             { "people", "People", "USERS" },
             { "cats", "Categories", "CHART_PIE" },
+            { "items", "Mats & drugs", "GUN" },
             { "settings", "Settings", "GEAR" },
         }
 
@@ -3781,6 +4230,247 @@ local Core = (function()
             muted("Own bank moves (withdraw and deposit) aren't counted. Click a row in the Log to change its category.")
         end
 
+        -- Mats & drugs tab ------------------------------------------------------------------
+
+        local ITEM_PERIODS = { { "today", "Today" }, { "week", "This week" }, { "month", "This month" } }
+
+        function ITEMS.amount(item, n)
+            return item == "mats" and commas(n) or (commas(n) .. " g")
+        end
+
+        function ITEMS.draw_cards(sum, fs)
+            if not imgui.BeginTable("##isum", 3, E.SizingStretchSame) then
+                return
+            end
+            imgui.TableNextRow()
+            for i, p in ipairs(ITEM_PERIODS) do
+                imgui.TableSetColumnIndex(i - 1)
+                local s = sum[p[1]]
+                if card_begin("##ic" .. p[1], 0, fs * 5.6) then
+                    label(p[1] == "month" and month_label(month_key(os.time())) or p[2])
+                    for _, k in ipairs(ITEMS.ORDER) do
+                        local it = s.items[k]
+                        local net = it.inn - it.out
+                        text(ITEMS.NAMES[k])
+                        right_text(net == 0 and PAL.muted or amount_col(net), (net > 0 and "+" or (net < 0 and "-" or "")) .. ITEMS.amount(k, math.abs(net)))
+                        if imgui.IsItemHovered() then
+                            imgui.SetTooltip("%s", "In " .. ITEMS.amount(k, it.inn) .. ", out " .. ITEMS.amount(k, it.out) .. " (storage moves not counted)")
+                        end
+                    end
+                end
+                card_end()
+            end
+            imgui.EndTable()
+        end
+
+        function ITEMS.draw_reasons(sum, fs)
+            for i, p in ipairs(ITEM_PERIODS) do
+                if i > 1 then
+                    imgui.SameLine(0, 4)
+                end
+                if button(p[2] .. "##ip" .. p[1], UI.item_period == p[1] and "primary" or nil) then
+                    UI.item_period = p[1]
+                end
+            end
+            imgui.SameLine()
+            muted("Why it changed")
+            local cats = sum[UI.item_period].cats
+            local rows = {}
+            for _, c in ipairs(ITEMS.CATS) do
+                if cats[c] then
+                    rows[#rows + 1] = c
+                end
+            end
+            for c in pairs(cats) do
+                local known = false
+                for _, k in ipairs(ITEMS.CATS) do
+                    known = known or k == c
+                end
+                if not known then
+                    rows[#rows + 1] = c
+                end
+            end
+            if #rows == 0 then
+                muted("Nothing changed in this time.")
+                return
+            end
+            local h = math.min(fs * 9, (#rows + 1) * imgui.GetTextLineHeightWithSpacing() + fs)
+            if imgui.BeginTable("##ireasons", 4, E.SizingStretchSame + E.RowBg + E.ScrollY, V2(0, h)) then
+                imgui.TableSetupScrollFreeze(0, 1)
+                imgui.TableSetupColumn("Reason", E.WidthStretch, 1)
+                for _, k in ipairs(ITEMS.ORDER) do
+                    imgui.TableSetupColumn(ITEMS.NAMES[k], E.WidthStretch, 1)
+                end
+                imgui.TableHeadersRow()
+                for _, c in ipairs(rows) do
+                    imgui.TableNextRow()
+                    imgui.TableSetColumnIndex(0)
+                    if c == "Unknown" or c == "Storage" then
+                        muted(c)
+                    else
+                        text(c)
+                    end
+                    for j, k in ipairs(ITEMS.ORDER) do
+                        imgui.TableSetColumnIndex(j)
+                        local v = cats[c][k]
+                        if v == 0 then
+                            muted("-")
+                        else
+                            text_col(amount_col(v), (v > 0 and "+" or "-") .. ITEMS.amount(k, math.abs(v)))
+                        end
+                    end
+                end
+                imgui.EndTable()
+            end
+        end
+
+        function ITEMS.build_rows()
+            local key = UI.item_month or month_key(os.time())
+            local m = ITEMS.months[key] or ITEMS.load_month(key)
+            local sig = ITEMS.version .. "|" .. key .. "|" .. tostring(UI.item_filter)
+            if sig == UI.irows_sig then
+                return UI.irows
+            end
+            local rows = {}
+            for i = #m.list, 1, -1 do
+                local e = m.list[i]
+                if not UI.item_filter or e.item == UI.item_filter then
+                    rows[#rows + 1] = e
+                end
+            end
+            UI.irows, UI.irows_sig = rows, sig
+            return rows
+        end
+
+        function ITEMS.draw_detail(e, fs)
+            text_col(amount_col(e.n), (e.n > 0 and "+" or "-") .. ITEMS.amount(e.item, math.abs(e.n)) .. " " .. ITEMS.NAMES[e.item]:lower())
+            imgui.SameLine()
+            muted(os.date("%a %d %b %Y, %H:%M:%S", e.t) .. (e.who and (DOT .. e.who) or "")
+                .. (e.after and (DOT .. "after: " .. ITEMS.amount(e.item, e.after)) or ""))
+            imgui.PushTextWrapPos(0)
+            if e.msg ~= "" then
+                text(e.msg)
+            else
+                muted("No message.")
+            end
+            imgui.PopTextWrapPos()
+            imgui.AlignTextToFramePadding()
+            muted("Reason")
+            imgui.SameLine()
+            imgui.SetNextItemWidth(fs * 10)
+            if imgui.BeginCombo("##icat", e.cat, E.HeightLarge) then
+                for _, c in ipairs(ITEMS.CATS) do
+                    if imgui.Selectable(c, c == e.cat) then
+                        ITEMS.set_category(e, c)
+                    end
+                end
+                imgui.EndCombo()
+            end
+        end
+
+        local function draw_items()
+            local fs = imgui.GetFontSize()
+            if not UI.clip_items then
+                UI.clip_items = imgui.ImGuiListClipper()
+            end
+            UI.item_period = UI.item_period or "today"
+            local parts = {}
+            for _, k in ipairs(ITEMS.ORDER) do
+                if ITEMS.bal[k] then
+                    parts[#parts + 1] = ITEMS.NAMES[k] .. " " .. ITEMS.amount(k, ITEMS.bal[k])
+                end
+            end
+            if #parts > 0 then
+                muted("You have " .. table.concat(parts, DOT) .. " (" .. tostring(ITEMS.bal_src or "?") .. ", "
+                    .. os.date("%H:%M", ITEMS.bal_t or os.time()) .. ")")
+            else
+                muted("Type /stats once so I can see how much you have. Changes are logged either way.")
+            end
+
+            local sum = ITEMS.totals()
+            ITEMS.draw_cards(sum, fs)
+            ITEMS.draw_reasons(sum, fs)
+
+            imgui.SetNextItemWidth(fs * 8)
+            if imgui.BeginCombo("##ifilter", UI.item_filter and ITEMS.NAMES[UI.item_filter] or "Everything", E.HeightLarge) then
+                if imgui.Selectable("Everything", UI.item_filter == nil) then
+                    UI.item_filter = nil
+                end
+                for _, k in ipairs(ITEMS.ORDER) do
+                    if imgui.Selectable(ITEMS.NAMES[k], UI.item_filter == k) then
+                        UI.item_filter = k
+                    end
+                end
+                imgui.EndCombo()
+            end
+            imgui.SameLine()
+            UI.item_month = UI.item_month or month_key(os.time())
+            imgui.SetNextItemWidth(fs * 8)
+            if imgui.BeginCombo("##imonth", month_label(UI.item_month), E.HeightLarge) then
+                if os.clock() - (UI.item_months_at or -100) > 30 then
+                    UI.item_months, UI.item_months_at = ITEMS.months_list(), os.clock()
+                end
+                for _, k in ipairs(UI.item_months) do
+                    if imgui.Selectable(month_label(k), k == UI.item_month) then
+                        UI.item_month, UI.item_sel = k, nil
+                    end
+                end
+                imgui.EndCombo()
+            end
+            local rows = ITEMS.build_rows()
+            imgui.SameLine()
+            muted(#rows .. (#rows == 1 and " change" or " changes"))
+
+            local detail_h = UI.item_sel and (imgui.GetFrameHeightWithSpacing() * 2 + imgui.GetTextLineHeightWithSpacing() * 2 + fs) or 0
+            local table_h = math.max(fs * 5, imgui.GetContentRegionAvail().y - detail_h)
+            if #rows == 0 then
+                muted("Nothing logged this month yet. Using, giving, getting or storing mats, pot or crack shows up here.")
+            elseif imgui.BeginTable("##ilog", 6, E.ScrollY + E.RowBg + E.BordersInnerH + E.SizingStretchProp + E.Resizable, V2(0, table_h)) then
+                imgui.TableSetupScrollFreeze(0, 1)
+                imgui.TableSetupColumn("Time", E.WidthFixed, fs * 6.6)
+                imgui.TableSetupColumn("Item", E.WidthFixed, fs * 4.6)
+                imgui.TableSetupColumn("Change", E.WidthFixed, fs * 5.6)
+                imgui.TableSetupColumn("Reason", E.WidthFixed, fs * 6)
+                imgui.TableSetupColumn("After", E.WidthFixed, fs * 5.6)
+                imgui.TableSetupColumn("Message", E.WidthStretch, 1)
+                imgui.TableHeadersRow()
+                local clip = UI.clip_items
+                clip:Begin(#rows)
+                while clip:Step() do
+                    for i = clip.DisplayStart + 1, clip.DisplayEnd do
+                        local e = rows[i]
+                        e._ts = e._ts or os.date("%d %b %H:%M", e.t)
+                        imgui.TableNextRow()
+                        imgui.TableSetColumnIndex(0)
+                        if imgui.Selectable(e._ts .. "##ie" .. e.id, UI.item_sel == e, E.SpanAllColumns) then
+                            UI.item_sel = UI.item_sel ~= e and e or nil
+                        end
+                        imgui.TableSetColumnIndex(1)
+                        text(ITEMS.NAMES[e.item])
+                        imgui.TableSetColumnIndex(2)
+                        text_col(amount_col(e.n), (e.n > 0 and "+" or "-") .. ITEMS.amount(e.item, math.abs(e.n)))
+                        imgui.TableSetColumnIndex(3)
+                        if e.cat == "Unknown" or e.cat == "Storage" then
+                            muted(e.cat)
+                        else
+                            text(e.cat)
+                        end
+                        imgui.TableSetColumnIndex(4)
+                        muted(e.after and ITEMS.amount(e.item, e.after) or "")
+                        imgui.TableSetColumnIndex(5)
+                        text(e.msg)
+                    end
+                end
+                imgui.EndTable()
+            end
+            if UI.item_sel then
+                if card_begin("##idetail", 0, 0) then
+                    ITEMS.draw_detail(UI.item_sel, fs)
+                end
+                card_end()
+            end
+        end
+
         -- Settings tab ------------------------------------------------------------------------
 
         -- Settings tab: drawn by the host (each one has different keys and HUD options)
@@ -3792,7 +4482,7 @@ local Core = (function()
             end
         end
 
-        local TAB_DRAW = { fights = draw_fights, log = draw_log, people = draw_people, cats = draw_cats, settings = draw_settings }
+        local TAB_DRAW = { fights = draw_fights, log = draw_log, people = draw_people, cats = draw_cats, items = draw_items, settings = draw_settings }
 
         local function draw_paused()
             label("Switched off")
@@ -3934,6 +4624,7 @@ local Core = (function()
             fights_save_now()
         end
         safe("turfs", FIGHTS.turf.tick)
+        safe("items", ITEMS.tick)
         safe("hud", update_hud_state)
         safe("coverage", IMPORT.cover_tick)
         safe("chat log import", IMPORT.step)
@@ -3954,11 +4645,13 @@ local Core = (function()
                 safe("save turfs", FIGHTS.turf.save_now)
             end
             safe("coverage", IMPORT.cover_save)
+            safe("save items", ITEMS.save_all)
         end
     end
 
     local function load_all(yield)
         fights_load()
+        safe("items", ITEMS.load)
         local ck = month_key(os.time())
         load_month(prev_month_key(ck), yield)
         load_month(ck, yield)
@@ -3997,6 +4690,7 @@ local Core = (function()
             SCAN.done = {}
             UI.sel, UI.sel_fight, UI.sel_person = nil, nil, nil
             UI.rows_sig, UI.frows_sig, UI.prows_sig, UI.crows_sig = nil, nil, nil, nil
+            UI.irows_sig, UI.item_sel = nil, nil
             safe("reload", load_all)
         end
     end
@@ -4048,6 +4742,11 @@ local Core = (function()
                     say("HUD box " .. (on and "on" or "off") .. ".")
                 end
             end
+        elseif arg == "items" or arg == "mats" or arg == "drugs" then
+            UI.tab = "items"
+            HOST.settings.tab = "items"
+            save_settings_soon()
+            pcall(HOST.open)
         elseif arg == "import" then
             IMPORT.step(true)
             say("Reading your chat logs for money the tracker missed. New entries show up in the Log tab in a few seconds.")
@@ -4055,7 +4754,7 @@ local Core = (function()
             local ok, name = export_csv(month_key(os.time()))
             say(ok and ("Saved " .. name .. " in moonloader\\config\\moneytracker.") or "Couldn't save the CSV. Is it open in Excel?")
         else
-            say("/money opens it (or " .. key_text() .. "). /money fight starts or stops a fight. /money turfs turns auto turf tracking on or off. /money hud shows the HUD box. /money export saves this month as CSV. /money import reads your chat logs again.")
+            say("/money opens it (or " .. key_text() .. "). /money fight starts or stops a fight. /money turfs turns auto turf tracking on or off. /money hud shows the HUD box. /money items shows your mats, pot and crack. /money export saves this month as CSV. /money import reads your chat logs again.")
         end
     end
 
@@ -4083,7 +4782,7 @@ local Core = (function()
     M.S = S
     M.POLL_MS = C.POLL_MS
     M.DOT = DOT
-    M.VERSION = "1.3"
+    M.VERSION = "1.4"
     M.util = {
         json = json, read_file = read_file, write_file_atomic = write_file_atomic, file_exists = file_exists, trim = trim,
         money = money, signed = signed, data_path = data_path, month_key = month_key,
@@ -4097,7 +4796,7 @@ local Core = (function()
         fight_begin = fight_begin, fight_finish = fight_finish, fight_delete = fight_delete, select_fight = W.select_fight,
         select_entry = W.select_entry, show_log = W.show_log, scan_month_people = scan_month_people,
         start_people_scan = start_people_scan, SCAN = SCAN, list_months = list_months, commas = commas, signed = signed,
-        short = short, week_start = week_start,
+        short = short, week_start = week_start, ITEMS = ITEMS,
     }
 
     return M
